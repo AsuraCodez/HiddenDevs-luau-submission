@@ -64,6 +64,9 @@ local REGEN_DELAY = 1.75
 
 -- I keep temp stuff in here so it can all be cleaned up on respawn.
 -- That stops old hitbox connections and bar tweens from carrying over to the new character.
+-- This is basically my small maid system. Instead of leaving connections and random instances everywhere
+-- I put them in one table and clean them from one place when the character resets.
+-- Makes it way less messy and stops old combat stuff from affecting the new character.
 type CombatRuntime = {
 	_maid: {RBXScriptConnection | Instance},
 	_hitboxNonce: number,
@@ -85,11 +88,14 @@ function CombatRuntime.new(): CombatRuntime
 end
 
 function CombatRuntime:add(taskItem: RBXScriptConnection | Instance): RBXScriptConnection | Instance
+	-- Anything temporary gets stored here so I do not have to remember every connection manually.
 	table.insert(self._maid, taskItem)
 	return taskItem
 end
 
 function CombatRuntime:cleanup()
+	-- Cleanup supports both connections and instances because this script creates both.
+	-- Connections get disconnected and instances get destroyed if they are still in the game.
 	for _, taskItem in ipairs(self._maid) do
 		if typeof(taskItem) == "RBXScriptConnection" then
 			if taskItem.Connected then
@@ -109,6 +115,8 @@ function CombatRuntime:cleanup()
 end
 
 function CombatRuntime:nextNonce(): number
+	-- Every hitbox gets a newer number.
+	-- If another swing starts then the older hitbox can see it is outdated and stop running.
 	self._hitboxNonce += 1
 	return self._hitboxNonce
 end
@@ -152,13 +160,15 @@ end
 player.CharacterAdded:Connect(onCharacterAdded)
 
 local function updateStaminaUI()
+	-- Clamp keeps the bar safe even if stamina somehow goes below 0 or above max.
 	local percent: number = math.clamp(currentStamina / maxStamina, 0, 1)
 
+	-- Cancel the last bar tween first so fast clicks do not stack a bunch of tweens.
+	-- Without this the ui can feel delayed because old tweens are still trying to finish.
 	if runtime._staminaTween then
 		runtime._staminaTween:Cancel()
 	end
 
-	-- Cancel the last bar tween first so fast clicks do not stack a bunch of tweens.
 	runtime._staminaTween = TweenService:Create(
 		staminaBar,
 		TweenInfo.new(0.2, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
@@ -184,6 +194,7 @@ local function spawnCombatVFX(targetPart: BasePart)
 	end
 
 	-- I only spawn this on a real hit so the effect shows up at the contact point.
+	-- I clone it instead of moving the original because the original in ReplicatedStorage should stay as the clean template.
 	local vfxClone = vfxTemplate:Clone()
 
 	if vfxClone:IsA("Model") then
@@ -200,6 +211,7 @@ local function spawnCombatVFX(targetPart: BasePart)
 		elseif descendant:IsA("Beam") then
 			descendant.Enabled = true
 		elseif descendant:IsA("PointLight") then
+			-- Tween the light down fast so the hit has a quick flash instead of just popping in and staying bright.
 			local flash = TweenService:Create(
 				descendant,
 				TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
@@ -215,6 +227,7 @@ end
 local function createBaseHitbox(source: BasePart): Part
 	-- This box is only here for hit checks.
 	-- It stays invisible and does not interfere with physics.
+	-- CanQuery stays on because overlap checks need to be able to find parts inside it.
 	local hitbox = Instance.new("Part")
 	hitbox.Name = "ClientHitbox"
 	hitbox.Size = HITBOX_SIZE
@@ -234,8 +247,8 @@ local function createBaseHitbox(source: BasePart): Part
 end
 
 local function playHitSound(targetPart: BasePart, isCritical: boolean)
-	-- Normal hit sound comes from the target.
-	-- Crit sound so the last hit feels heavier.
+	-- Normal hit sound plays on the enemy.
+	-- Crit sound plays from me so the last hit feels louder and heavier.
 	local sound = (isCritical and criticalHitSound or hitSound):Clone()
 	sound.Parent = isCritical and (getRootPart(character) or character) or targetPart
 	sound:Play()
@@ -245,6 +258,7 @@ local function playHitSound(targetPart: BasePart, isCritical: boolean)
 end
 
 local function applyKnockback(targetHRP: BasePart, source: BasePart, force: number)
+	-- Knockback is based on the direction from me to the target so enemies get pushed away naturally.
 	-- If both parts are basically in the same spot, just use the attacker's look direction.
 	local direction = targetHRP.Position - source.Position
 	if direction.Magnitude < 0.001 then
@@ -254,6 +268,7 @@ local function applyKnockback(targetHRP: BasePart, source: BasePart, force: numb
 	end
 
 	-- I use LinearVelocity here because it gives a short push and is easy to clean up.
+	-- Debris removes it after a tiny moment so the target does not keep flying forever.
 	local linearVelocity = Instance.new("LinearVelocity")
 	local attachment = Instance.new("Attachment")
 	attachment.Parent = targetHRP
@@ -269,7 +284,8 @@ local function applyKnockback(targetHRP: BasePart, source: BasePart, force: numb
 end
 
 local function handleValidHit(targetChar: Model, targetPart: BasePart, source: BasePart, damage: number, isCritical: boolean)
-	-- One landed hit handles all the local feedback from one place.
+	-- If the punch actually hits, this is where all the hit stuff happens.
+	-- I keep the hit result in one function so sounds vfx knockback and server damage stay grouped together.
 	spawnCombatVFX(targetPart)
 	playHitSound(targetPart, isCritical)
 
@@ -279,18 +295,26 @@ local function handleValidHit(targetChar: Model, targetPart: BasePart, source: B
 		applyKnockback(targetHRP, source, knockbackForce)
 	end
 
-	-- The client asks for damage here so the hit feels instant.
-	-- The server should still be the one that fully validates it.
+	--[[After the local effects play, I tell the server who got hit and how much damage this swing dealt.
+	The client does the visuals fast so combat feels instant.
+	But the server still has to check it for safety because the client should not be trusted by itself.]]
 	combatRemote:FireServer(damage, targetChar, knockbackForce)
 end
 
 -- The hitbox starts following the arm right away.
 -- The actual hit check waits a bit so the punch lands with the animation instead of on click.
+-- This makes the timing feel more fair because the damage happens when the swing visually connects.
 local function connectHitboxEvents(hitbox: Part, source: BasePart, damage: number, duration: number, activationDelay: number, isCritical: boolean)
 	local alreadyHit: {[Model]: boolean} = {}
+
+	--[[I give each hitbox a number so old ones can tell when they are not the newest anymore.
+	This matters if another swing starts or the player respawns.
+	It also helps stop delayed heartbeat logic from an old swing from randomly hitting later.]]
 	local nonce = runtime:nextNonce()
 
-	-- Ignore the local player and the hitbox part itself.
+	--[[This makes the box ignore my own character and itself.
+	Without this it could find my body parts instead of only checking enemies.
+	MaxParts is also limited so the check does not scan more than it needs to.]]
 	local overlapParams = OverlapParams.new()
 	overlapParams.FilterType = Enum.RaycastFilterType.Exclude
 	overlapParams.FilterDescendantsInstances = {character, hitbox}
@@ -306,6 +330,7 @@ local function connectHitboxEvents(hitbox: Part, source: BasePart, damage: numbe
 		end
 
 		if nonce ~= runtime._hitboxNonce then
+			-- A newer hitbox exists now so this old one should stop doing checks.
 			connection:Disconnect()
 			return
 		end
@@ -318,14 +343,16 @@ local function connectHitboxEvents(hitbox: Part, source: BasePart, damage: numbe
 			return
 		end
 
-		-- I used overlap checks here because they were more consistent than Touched for this.
+		-- I used overlap checks here because they were more consistent than touched for this.
+		-- Touched can miss quick hits or fire weirdly but this checks the box directly every frame.
 		local parts = Workspace:GetPartBoundsInBox(hitbox.CFrame, hitbox.Size, overlapParams)
 		for _, part in ipairs(parts) do
 			local targetChar = part:FindFirstAncestorOfClass("Model")
 			local targetHumanoid = targetChar and targetChar:FindFirstChildWhichIsA("Humanoid")
 			local hasHitbox = targetChar and targetChar:FindFirstChild("hitbox")
 
-			-- Stops one swing from hitting the same target more than once.
+			--[[I save the character after it gets hit once by this swing.
+			That way one punch does not damage the same person again from another body part.]]
 			if targetChar and targetHumanoid and targetHumanoid.Health > 0 and hasHitbox and not alreadyHit[targetChar] then
 				alreadyHit[targetChar] = true
 				handleValidHit(targetChar, part, source, damage, isCritical)
@@ -333,6 +360,7 @@ local function connectHitboxEvents(hitbox: Part, source: BasePart, damage: numbe
 		end
 
 		if elapsed >= activationDelay + duration then
+			-- Once the active frames are over the hitbox should stop checking completely.
 			connection:Disconnect()
 		end
 	end)
@@ -348,7 +376,8 @@ local function createHitbox(source: BasePart, damage: number, duration: number, 
 end
 
 task.spawn(function()
-	-- If the player waits too long, the combo goes back to the first hit.
+	-- If the player waits too long, the combo goes back to the first index.
+	-- I run this in the background so the combo can reset even when the player is not clicking.
 	while true do
 		if comboIndex > 0 and (os.clock() - lastAttackTime >= comboResetDelay) then
 			comboIndex = 0
@@ -359,7 +388,9 @@ task.spawn(function()
 end)
 
 task.spawn(function()
-	-- Stamina does not start coming back right away after an attack.
+	--[[Stamina waits a bit before coming back.
+	That way I can not just spam hits and regen at the same time.
+	It makes the player actually pace attacks instead of mashing forever.]]
 	while true do
 		local timeSinceLastAttack = os.clock() - lastAttackTime
 
@@ -377,7 +408,7 @@ local function playAttackAnimation(index: number)
 	local anims = {m1Anim, m2Anim, m3Anim}
 	local anim = anims[index + 1]
 	if anim then
-		-- Small fade so the combo does not snap too hard between animations.
+		-- Small fade so the combo does not snap back too hard between animations.
 		anim:Play(0.05, 1, 1)
 	end
 
@@ -385,6 +416,7 @@ local function playAttackAnimation(index: number)
 end
 
 local function playSwingSound()
+	-- Clone the sound so repeated swings can overlap without cutting each other off.
 	local swing = swingSound:Clone()
 	swing.Parent = getRootPart(character) or character
 	swing:Play()
@@ -394,7 +426,8 @@ local function playSwingSound()
 end
 
 local function applyCameraShake()
-	-- Kept this small since it happens on every swing.
+	-- a tiny camera shake on every hit, kept small so its not an inconvenience
+	-- It just adds impact to the punch without making the camera annoying.
 	local camBump = TweenService:Create(
 		humanoid,
 		TweenInfo.new(0.05, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
@@ -419,6 +452,7 @@ local function applyCameraZoom()
 	end
 
 	-- The last hit gets a stronger camera cue so it stands out more.
+	-- Only the finisher gets this because zooming every punch would feel too much.
 	local camZoom = TweenService:Create(
 		camera,
 		TweenInfo.new(0.3, Enum.EasingStyle.Quad, Enum.EasingDirection.Out),
@@ -437,7 +471,8 @@ local function applyCameraZoom()
 end
 
 local function canAttack(input: InputObject, gameProcessed: boolean): boolean
-	-- All the checks for whether the player can attack go through here.
+	-- All the checks for whether the player can attack go through here thats pretty much all it does.
+	-- Keeping it in one function makes the input code cleaner and easier to change later.
 	if gameProcessed then
 		return false
 	end
@@ -462,13 +497,17 @@ local function canAttack(input: InputObject, gameProcessed: boolean): boolean
 end
 
 local function getAttackData()
+	-- This picks the damage timing and recovery for the current combo step.
+	-- Since comboIndex starts at 0 I add 1 when reading arrays.
 	local damage = NORMAL_DAMAGE
 	local isCritical = false
 	local startup = HITBOX_STARTUP[comboIndex + 1] or HITBOX_STARTUP[#HITBOX_STARTUP]
 	local recovery = ATTACK_RECOVERY[comboIndex + 1] or ATTACK_RECOVERY[#ATTACK_RECOVERY]
 
 	-- Startup is when the hit turns on.
-	-- Recovery is how long the player has to wait before starting the next swing.
+	--[[Recovery is how long the player has to wait before starting the next swing.
+	comboIndex starts at 0, so 2 is the third heavy hit in the combo.
+	That last hit gets more damage and stronger feedback so the combo has a real finisher.]]
 	if comboIndex == 2 then
 		damage = CRITICAL_DAMAGE
 		isCritical = true
@@ -480,7 +519,8 @@ end
 local function getAttackRecovery(animationTrack: AnimationTrack?, fallbackRecovery: number): number
 	local recovery = fallbackRecovery
 
-	-- This makes sure the next swing does not start before the current one looks and sounds done.
+	-- This makes sure the next swing does not start before the current one's animation and sounds are done.
+	-- I take the biggest time because recovery should respect the longest thing still playing.
 	if animationTrack and animationTrack.Length > 0 then
 		recovery = math.max(recovery, animationTrack.Length)
 	end
@@ -512,11 +552,15 @@ UserInputService.InputBegan:Connect(function(input: InputObject, gameProcessed: 
 	end
 
 	-- Set up the hit timing first, then play the swing, then wait out recovery.
+	-- The hitbox has its own startup delay so creating it before the animation is fine.
 	createHitbox(arm, damage, HITBOX_LIFETIME, startup, isCritical)
 	local currentAnimation = playAttackAnimation(comboIndex)
 	playSwingSound()
 	applyCameraShake()
 
+	-- This moves the combo to the next punch.
+	-- After the third punch, % 3 sends it back to the first one.
+	-- Modulo keeps it simple instead of writing extra if statements for the reset.
 	comboIndex = (comboIndex + 1) % 3
 
 	task.wait(getAttackRecovery(currentAnimation, recoveryFallback))
@@ -527,4 +571,4 @@ end)
 updateStaminaUI()
 
 -- Made by Aether :)
--- This script fought back a few times, but it lost.
+-- script handles stuff like stamina, combos, hitboxes, sounds, and camera effects.
